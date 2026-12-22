@@ -65,20 +65,73 @@ where
                     }
                     .expect("response json should have an id");
 
+                    let error = &json["error"];
                     return MethodResponse::error(
                         id,
-                        ErrorObject::borrowed(
+                        ErrorObject::owned(
                             new_error_code,
-                            json.get("error")
-                                .and_then(|v| v.get("message"))
-                                .and_then(|m| m.as_str())
-                                .unwrap_or("Invalid params"),
-                            None,
+                            error["message"].as_str().unwrap_or("Invalid params"),
+                            // The reason the parameters were rejected, such as a serde error.
+                            error.get("data"),
                         ),
                     );
                 }
             }
             response
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::FutureExt;
+    use jsonrpsee_types::{ErrorCode, Id, Request};
+
+    use super::*;
+
+    /// A service which fails every call with `InvalidParams` and the given `data`.
+    #[derive(Clone)]
+    struct Rejects(Option<&'static str>);
+
+    impl<'a> RpcServiceT<'a> for Rejects {
+        type Future = futures::future::Ready<MethodResponse>;
+
+        fn call(&self, request: Request<'a>) -> Self::Future {
+            let code = ErrorCode::InvalidParams.code();
+            futures::future::ready(MethodResponse::error(
+                request.id,
+                ErrorObject::owned(code, "Invalid params", self.0),
+            ))
+        }
+    }
+
+    /// The rewritten error returned for an `InvalidParams` failure with `data`.
+    fn rewritten_error(data: Option<&'static str>) -> serde_json::Value {
+        let request = Request::new("method".into(), None, Id::Number(7));
+        let response = FixRpcResponseMiddleware::new(Rejects(data))
+            .call(request)
+            .now_or_never()
+            .expect("the mock service is always ready");
+        let json: serde_json::Value = serde_json::from_str(&response.into_parts().0)
+            .expect("response string should be valid json");
+
+        assert_eq!(json["id"], 7);
+        json["error"].clone()
+    }
+
+    #[test]
+    fn invalid_params_rewrite_keeps_error_data() {
+        assert_eq!(
+            rewritten_error(Some("invalid finalizer address")),
+            serde_json::json!({
+                "code": -1,
+                "message": "Invalid params",
+                "data": "invalid finalizer address",
+            })
+        );
+        assert_eq!(
+            rewritten_error(None),
+            serde_json::json!({ "code": -1, "message": "Invalid params" })
+        );
     }
 }
